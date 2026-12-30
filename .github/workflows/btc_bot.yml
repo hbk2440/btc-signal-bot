@@ -5,6 +5,14 @@ on:
     - cron: '1,16,31,46 * * * *'
   workflow_dispatch:
 
+concurrency:
+  group: btc-signal-scan
+  cancel-in-progress: false
+
+permissions:
+  actions: read
+  contents: read
+
 jobs:
   scan:
     runs-on: ubuntu-latest
@@ -13,9 +21,56 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+      - name: Find previous candle state
+        id: previous-state
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const branch = context.ref.replace("refs/heads/", "");
+            const { data } = await github.rest.actions.listWorkflowRuns({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              workflow_id: "btc_bot.yml",
+              branch,
+              status: "completed",
+              per_page: 100,
+            });
+            for (const run of data.workflow_runs) {
+              if (run.id === context.runId) continue;
+              const { data: artifactData } = await github.rest.actions.listWorkflowRunArtifacts({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                run_id: run.id,
+                per_page: 100,
+              });
+              const stateArtifact = artifactData.artifacts.find(
+                artifact => artifact.name === "btc-candle-state" && !artifact.expired
+              );
+              if (stateArtifact) {
+                core.setOutput("run-id", String(run.id));
+                return;
+              }
+            }
+            core.setOutput("run-id", "");
+      - name: Restore previous candle state
+        if: steps.previous-state.outputs.run-id != ''
+        uses: actions/download-artifact@v4
+        with:
+          name: btc-candle-state
+          run-id: ${{ steps.previous-state.outputs.run-id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: candle-state
       - run: pip install requests
       - run: python btc_signal_bot.py
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           CHAT_ID: ${{ secrets.CHAT_ID }}
+      - name: Persist candle state
+        if: ${{ always() && hashFiles('candle-state/state.json') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: btc-candle-state
+          path: candle-state/state.json
+          if-no-files-found: error
+          retention-days: 90
           

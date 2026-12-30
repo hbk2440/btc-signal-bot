@@ -1,12 +1,16 @@
+import json
 import os
 import requests
+from pathlib import Path
 from datetime import datetime, timezone, timedelta
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 CHAT_ID = os.environ["CHAT_ID"]
+STATE_FILE = Path(os.environ.get("CANDLE_STATE_FILE", "candle-state/state.json"))
 
 SYMBOL = "BTCUSDT"
 INTERVAL = "15m"
+INTERVAL_MS = 15 * 60 * 1000
 SWING_LOOKBACK = 16
 SL_BUFFER_USD = 180.0
 MIN_WICK_RATIO = 0.35
@@ -21,7 +25,11 @@ def send_telegram(msg, chat_id=None):
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
     payload = {"chat_id": str(chat_id or CHAT_ID), "text": msg, "parse_mode": "HTML"}
     r = requests.post(url, json=payload, timeout=15)
-    print(f"Telegram status: {r.status_code}", flush=True)
+    r.raise_for_status()
+    result = r.json()
+    if not result.get("ok"):
+        raise RuntimeError(f"Telegram rejected sendMessage: {result.get('description', 'ok=false')}")
+    print(f"[TG Sent] HTTP {r.status_code}", flush=True)
 
 
 def fetch_candles(limit=750):
@@ -349,85 +357,198 @@ def process_telegram_commands(candles):
         requests.get(url, params={"offset": max_id + 1, "timeout": 0}, timeout=10)
     except Exception as e:
         print(f"[Command Error] {e}", flush=True)
+        raise
+
+
+def load_last_processed_timestamp(closed_candles):
+    if not closed_candles:
+        raise RuntimeError("Exchange returned no closed 15m candles")
+    if not STATE_FILE.exists():
+        return closed_candles[-1]["open_time"] - INTERVAL_MS
+    try:
+        saved = json.loads(STATE_FILE.read_text())
+        timestamp = saved["last_processed_open_time"]
+        if not isinstance(timestamp, int) or timestamp < 0:
+            raise ValueError("timestamp must be a non-negative integer")
+        return timestamp
+    except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError) as e:
+        raise RuntimeError(f"Invalid candle state file {STATE_FILE}: {e}") from e
+
+
+def save_last_processed_timestamp(timestamp):
+    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    temporary_file = STATE_FILE.with_suffix(".tmp")
+    temporary_file.write_text(json.dumps({"last_processed_open_time": timestamp}) + "\n")
+    temporary_file.replace(STATE_FILE)
+
+
+def get_unprocessed_candles(closed, last_processed):
+    if last_processed > closed[-1]["open_time"]:
+        raise RuntimeError("Saved candle timestamp is newer than the latest closed exchange candle")
+    if last_processed < closed[0]["open_time"] - INTERVAL_MS:
+        raise RuntimeError("Saved candle timestamp is older than fetched history; refusing to skip missing candles")
+    pending = [c for c in closed if c["open_time"] > last_processed]
+    expected_timestamp = last_processed + INTERVAL_MS
+    for candle in pending:
+        if candle["open_time"] != expected_timestamp:
+            raise RuntimeError(f"Missing closed candle at {expected_timestamp}; refusing to skip it")
+        expected_timestamp += INTERVAL_MS
+    return pending
+
+
+def evaluate_candle(history, c, now_str):
+    if len(history) <= SWING_LOOKBACK:
+        print(f"[{now_str}] candle={c['open_time']} skipped: insufficient prior candles", flush=True)
+        return None
+
+    prev_window = history[-(SWING_LOOKBACK + 1):-1]
+    closes = [x["close"] for x in history]
+    ema200 = calc_ema(closes, 200)
+    rsi = calc_rsi(closes, 14)
+    vwap = calc_session_vwap(history)
+    a_high, a_low, _, _ = get_asian_and_prev_day_levels(history)
+    swing_low = min(x["low"] for x in prev_window)
+    swing_high = max(x["high"] for x in prev_window)
+    avg_vol = sum(x["volume"] for x in prev_window) / len(prev_window)
+    candle_range = c["high"] - c["low"]
+    if candle_range <= 0:
+        print(f"[{now_str}] candle={c['open_time']} skipped: non-positive candle range", flush=True)
+        return None
+    if None in (ema200, rsi, vwap):
+        print(f"[{now_str}] candle={c['open_time']} skipped: indicator unavailable", flush=True)
+        return None
+
+    lower_wick = min(c["open"], c["close"]) - c["low"]
+    upper_wick = c["high"] - max(c["open"], c["close"])
+    volume_ratio = c["volume"] / avg_vol if avg_vol else float("inf")
+    candidates = [
+        ("BUY", "swing_low", swing_low, c["low"] < swing_low, c["close"] > swing_low,
+         lower_wick / candle_range, volume_ratio >= MIN_VOL_MULT, rsi <= 42.0),
+    ]
+    if a_low is not None and a_low != swing_low:
+        candidates.append(
+            ("BUY", "asian_low", a_low, c["low"] < a_low, c["close"] > a_low,
+             lower_wick / candle_range, volume_ratio >= MIN_VOL_MULT, rsi <= 42.0)
+        )
+    candidates.append(
+        ("SELL", "swing_high", swing_high, c["high"] > swing_high, c["close"] < swing_high,
+         upper_wick / candle_range, volume_ratio >= MIN_VOL_MULT, rsi >= 58.0)
+    )
+    if a_high is not None and a_high != swing_high:
+        candidates.append(
+            ("SELL", "asian_high", a_high, c["high"] > a_high, c["close"] < a_high,
+             upper_wick / candle_range, volume_ratio >= MIN_VOL_MULT, rsi >= 58.0)
+        )
+
+    matches = []
+    for side, label, level, swept, reclaimed, wick_ratio, vol_ok, rsi_ok in candidates:
+        failures = []
+        if not swept:
+            failures.append("no sweep")
+        if not reclaimed:
+            failures.append("no reclaim")
+        if wick_ratio < MIN_WICK_RATIO:
+            failures.append(f"wick {wick_ratio:.2f} < {MIN_WICK_RATIO:.2f}")
+        if not vol_ok:
+            failures.append(f"volume {volume_ratio:.2f}x < {MIN_VOL_MULT:.2f}x")
+        if not rsi_ok:
+            failures.append(f"RSI {rsi:.1f} outside {side} threshold")
+        state = "accepted" if not failures else "rejected: " + ", ".join(failures)
+        print(f"[{now_str}] candle={c['open_time']} {side} {label} {state}", flush=True)
+        if not failures:
+            matches.append((side, level, label))
+
+    if not matches:
+        return None
+
+    side, level, label = matches[0]
+    if len(matches) > 1:
+        selected = ", ".join(f"{match[0]} {match[2]}" for match in matches[1:])
+        print(
+            f"[{now_str}] candle={c['open_time']} selected {side} {label}; "
+            f"also valid but not emitted (one alert per candle): {selected}",
+            flush=True,
+        )
+    entry = round(c["close"], 1)
+    if side == "BUY":
+        sl = round(c["low"] - SL_BUFFER_USD, 1)
+        risk = entry - sl
+        if risk <= 0:
+            print(f"[{now_str}] candle={c['open_time']} skipped: non-positive BUY risk", flush=True)
+            return None
+        rr1 = round(entry + risk, 1)
+        tp1 = round(min(vwap, rr1), 1) if vwap > entry + (risk * 0.6) else rr1
+        tp2 = round(entry + risk * 2, 1)
+    else:
+        sl = round(c["high"] + SL_BUFFER_USD, 1)
+        risk = sl - entry
+        if risk <= 0:
+            print(f"[{now_str}] candle={c['open_time']} skipped: non-positive SELL risk", flush=True)
+            return None
+        rr1 = round(entry - risk, 1)
+        tp1 = round(max(vwap, rr1), 1) if vwap < entry - (risk * 0.6) else rr1
+        tp2 = round(entry - risk * 2, 1)
+    return {
+        "side": side,
+        "level_label": label,
+        "entry": entry,
+        "sl": sl,
+        "tp1": tp1,
+        "tp2": tp2,
+        "risk": round(risk, 1),
+        "level": round(level, 1),
+        "vwap": vwap,
+        "ema200": ema200,
+        "rsi": rsi,
+        "volume_ratio": volume_ratio,
+    }
+
+
+def send_signal(sig, now_str):
+    emoji = "🟢" if sig["side"] == "BUY" else "🔴"
+    send_telegram(
+        f"{emoji} <b>BTCUSDT 15m {sig['side']} SIGNAL</b>\n"
+        f"<i>Liquidity Sweep + Reclaim ({sig['level_label']})</i>\n\n"
+        f"📍 <b>Entry:</b> {sig['entry']}\n"
+        f"🛑 <b>SL:</b> {sig['sl']} (Risk: ${sig['risk']})\n"
+        f"🎯 <b>TP1 (Book 55% + SL to BE):</b> {sig['tp1']}\n"
+        f"🎯 <b>TP2 (Runner 45%):</b> {sig['tp2']}\n\n"
+        f"📊 <b>Confluence:</b>\n"
+        f"• Swept Level: {sig['level']} ({sig['level_label']})\n"
+        f"• VWAP: {round(sig['vwap'], 1)} | EMA200: {round(sig['ema200'], 1)}\n"
+        f"• RSI(14): {round(sig['rsi'], 1)} | Vol: {sig['volume_ratio']:.2f}x\n"
+        f"🕒 {now_str}"
+    )
 
 
 def run_scan():
     candles = fetch_candles(limit=750)
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    closed = [c for c in candles if c["open_time"] + INTERVAL_MS <= now_ms]
+    if not closed:
+        raise RuntimeError("Exchange returned no closed 15m candles")
 
-    # 1. Pehle user ke Telegram commands ka reply dein
+    # Reply to user commands and manual dispatches before scanning market signals.
     process_telegram_commands(candles)
-
-    # 2. Manual GitHub Run par live status bhejein
     if os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
         send_telegram(build_status_msg(candles))
 
-    # 3. Latest closed 15m candle scan karein
-    closed = candles[:-1]
-    c = closed[-1]
-    prev_window = closed[-(SWING_LOOKBACK + 1):-1]
-
-    closes = [x["close"] for x in closed]
-    vols = [x["volume"] for x in prev_window]
-
-    ema200 = calc_ema(closes, 200)
-    rsi = calc_rsi(closes, 14)
-    vwap = calc_session_vwap(closed)
-    a_high, a_low, _, _ = get_asian_and_prev_day_levels(closed)
-
-    swing_low = min(x["low"] for x in prev_window)
-    swing_high = max(x["high"] for x in prev_window)
-    avg_vol = sum(vols) / len(vols)
-
-    key_low = min(swing_low, a_low) if a_low else swing_low
-    key_high = max(swing_high, a_high) if a_high else swing_high
-
-    now_str = datetime.now(IST).strftime("%I:%M %p IST")
-    candle_range = c["high"] - c["low"]
-    if candle_range <= 0 or None in (ema200, rsi, vwap):
-        print(f"[{now_str}] No setup.", flush=True)
+    last_processed = load_last_processed_timestamp(closed)
+    pending = get_unprocessed_candles(closed, last_processed)
+    if not pending:
+        print(f"No new closed candles after {last_processed}", flush=True)
         return
 
-    lower_wick = min(c["open"], c["close"]) - c["low"]
-    upper_wick = c["high"] - max(c["open"], c["close"])
-    vol_ok = c["volume"] >= (avg_vol * MIN_VOL_MULT)
-
-    sig = None
-    if (c["low"] < key_low) and (c["close"] > key_low) and (lower_wick / candle_range >= MIN_WICK_RATIO) and vol_ok and (rsi <= 42.0):
-        entry = round(c["close"], 1)
-        sl = round(c["low"] - SL_BUFFER_USD, 1)
-        risk = entry - sl
-        if risk > 0:
-            rr1 = round(entry + risk, 1)
-            tp1 = round(min(vwap, rr1), 1) if vwap > entry + (risk * 0.6) else rr1
-            sig = {"side": "BUY", "entry": entry, "sl": sl, "tp1": tp1, "tp2": round(entry + risk * 2, 1), "risk": round(risk, 1), "level": round(key_low, 1)}
-
-    elif (c["high"] > key_high) and (c["close"] < key_high) and (upper_wick / candle_range >= MIN_WICK_RATIO) and vol_ok and (rsi >= 58.0):
-        entry = round(c["close"], 1)
-        sl = round(c["high"] + SL_BUFFER_USD, 1)
-        risk = sl - entry
-        if risk > 0:
-            rr1 = round(entry - risk, 1)
-            tp1 = round(max(vwap, rr1), 1) if vwap < entry - (risk * 0.6) else rr1
-            sig = {"side": "SELL", "entry": entry, "sl": sl, "tp1": tp1, "tp2": round(entry - risk * 2, 1), "risk": round(risk, 1), "level": round(key_high, 1)}
-
-    if sig:
-        emoji = "🟢" if sig["side"] == "BUY" else "🔴"
-        send_telegram(
-            f"{emoji} <b>BTCUSDT 15m {sig['side']} SIGNAL</b>\n"
-            f"<i>Liquidity Sweep + Reclaim</i>\n\n"
-            f"📍 <b>Entry:</b> {sig['entry']}\n"
-            f"🛑 <b>SL:</b> {sig['sl']} (Risk: ${sig['risk']})\n"
-            f"🎯 <b>TP1 (Book 55% + SL to BE):</b> {sig['tp1']}\n"
-            f"🎯 <b>TP2 (Runner 45%):</b> {sig['tp2']}\n\n"
-            f"📊 <b>Confluence:</b>\n"
-            f"• Swept Level: {sig['level']}\n"
-            f"• VWAP: {round(vwap, 1)} | EMA200: {round(ema200, 1)}\n"
-            f"• RSI(14): {round(rsi, 1)} | Vol: {round(c['volume'] / avg_vol, 2)}x\n"
-            f"🕒 {now_str}"
-        )
-        print(f"[{now_str}] Signal Sent: {sig['side']} @ {sig['entry']}", flush=True)
-    else:
-        print(f"[{now_str}] Scanned 15m candle - No setup.", flush=True)
+    for c in pending:
+        index = closed.index(c)
+        history = closed[:index + 1]
+        now_str = datetime.fromtimestamp(c["open_time"] / 1000, tz=IST).strftime("%I:%M %p IST")
+        sig = evaluate_candle(history, c, now_str)
+        if sig:
+            send_signal(sig, now_str)
+        else:
+            print(f"[{now_str}] candle={c['open_time']} scanned: no setup", flush=True)
+        save_last_processed_timestamp(c["open_time"])
 
 
 if __name__ == "__main__":
