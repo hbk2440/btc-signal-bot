@@ -364,7 +364,13 @@ def load_last_processed_timestamp(closed_candles):
     if not closed_candles:
         raise RuntimeError("Exchange returned no closed 15m candles")
     if not STATE_FILE.exists():
-        return closed_candles[-1]["open_time"] - INTERVAL_MS
+        baseline = closed_candles[0]["open_time"] - INTERVAL_MS
+        print(
+            f"[State] No saved candle state found; starting catch-up at "
+            f"{baseline} ({len(closed_candles)} closed candles available)",
+            flush=True,
+        )
+        return baseline
     try:
         saved = json.loads(STATE_FILE.read_text())
         timestamp = saved["last_processed_open_time"]

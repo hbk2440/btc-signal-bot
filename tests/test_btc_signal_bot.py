@@ -18,7 +18,11 @@ class CandleStateTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             state_path = Path(tmp) / "state.json"
             with patch.object(bot, "STATE_FILE", state_path):
-                self.assertEqual(bot.load_last_processed_timestamp(candles), 1_800_000)
+                self.assertEqual(
+                    bot.load_last_processed_timestamp(candles),
+                    0,
+                )
+                self.assertEqual(bot.get_unprocessed_candles(candles, 0), candles)
                 bot.save_last_processed_timestamp(900_000)
                 self.assertEqual(bot.load_last_processed_timestamp(candles), 900_000)
                 self.assertEqual(bot.get_unprocessed_candles(candles, 900_000), candles[1:])
